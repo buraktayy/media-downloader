@@ -1,10 +1,13 @@
 import customtkinter as ctk
-import yt_dlp
-import threading
-import imageio_ffmpeg
-import os
-import sys
+import ctypes
 import math
+import os
+import queue
+import sys
+import threading
+
+import capture
+import downloader
 
 class MedyaIndiriciApp(ctk.CTk):
     def __init__(self):
@@ -21,6 +24,7 @@ class MedyaIndiriciApp(ctk.CTk):
 
         # Remove default title bar
         self.overrideredirect(True)
+        self.after(10, self.show_in_taskbar)
         
         # Transparent window for custom rounded corners effect
         self.configure(fg_color="#0a0a0a") # Deep dark for shadow effect
@@ -67,41 +71,43 @@ class MedyaIndiriciApp(ctk.CTk):
         self.sub_desc.pack(pady=(0, 30), anchor="w")
 
         # URL Input
-        self.url_var = ctk.StringVar()
-        self.url_entry = ctk.CTkEntry(self.content_frame, textvariable=self.url_var, placeholder_text="Bağlantıyı buraya yapıştırın...", 
+        self.url_entry = ctk.CTkEntry(self.content_frame, placeholder_text="Bağlantıyı buraya yapıştırın...", 
                                       height=50, font=ctk.CTkFont(size=14), corner_radius=6, 
                                       fg_color="#1E1C1A", border_color="#3A362D", border_width=1, text_color="#EAE6D5")
         self.url_entry.pack(fill="x", pady=(0, 20))
         
-        # Bind Enter key to download
-        self.url_entry.bind("<Return>", lambda event: self.start_download())
+        # Enter starts the download from anywhere in the window
         self.bind("<Return>", lambda event: self.start_download())
         
         # Options Frame
         self.options_frame = ctk.CTkFrame(self.content_frame, fg_color="transparent")
         self.options_frame.pack(fill="x", pady=(0, 20))
 
-        self.format_var = ctk.StringVar(value="Video (MP4)")
-        self.radio_video = ctk.CTkRadioButton(self.options_frame, text="Video (MP4)", variable=self.format_var, value="Video (MP4)", 
-                                              font=ctk.CTkFont(size=13), text_color="#D1CDBF", fg_color="#C89B66", hover_color="#B58B5C", border_color="#5A554A")
-        self.radio_video.pack(side="left", padx=(0, 20))
+        menu_style = dict(height=36, corner_radius=6, font=ctk.CTkFont(size=13), dropdown_font=ctk.CTkFont(size=13),
+                          fg_color="#1E1C1A", button_color="#3A362D", button_hover_color="#5A554A", text_color="#EAE6D5",
+                          dropdown_fg_color="#1E1C1A", dropdown_hover_color="#3A362D", dropdown_text_color="#EAE6D5")
+        self.format_var = ctk.StringVar(value="MP4")
+        self.quality_var = ctk.StringVar(value="En iyi")
+        self.format_menu = self.add_menu("Format", self.format_var, downloader.VIDEO_FORMATS + downloader.AUDIO_FORMATS,
+                                         menu_style, command=self.on_format_change)
+        self.quality_menu = self.add_menu("Kalite", self.quality_var, list(downloader.QUALITIES), menu_style)
 
-        self.radio_audio = ctk.CTkRadioButton(self.options_frame, text="Sadece Ses (MP3)", variable=self.format_var, value="Audio (MP3)",
-                                              font=ctk.CTkFont(size=13), text_color="#D1CDBF", fg_color="#C89B66", hover_color="#B58B5C", border_color="#5A554A")
-        self.radio_audio.pack(side="left")
-
-        # Download Button
-        self.download_btn = ctk.CTkButton(self.content_frame, text="İNDİRMEYİ BAŞLAT", height=45, width=180, font=ctk.CTkFont(size=13, weight="bold"),
+        # Buttons
+        self.buttons_frame = ctk.CTkFrame(self.content_frame, fg_color="transparent")
+        self.buttons_frame.pack(fill="x", pady=(5, 10))
+        self.download_btn = ctk.CTkButton(self.buttons_frame, text="İNDİRMEYİ BAŞLAT", height=45, width=180, font=ctk.CTkFont(size=13, weight="bold"),
                                           fg_color="#C89B66", text_color="#181715", hover_color="#B58B5C", corner_radius=6, command=self.start_download)
-        self.download_btn.pack(anchor="w", pady=(10, 15))
+        self.download_btn.pack(side="left")
+        self.browser_btn = ctk.CTkButton(self.buttons_frame, text="TARAYICIDA AÇ", height=45, width=150, font=ctk.CTkFont(size=13, weight="bold"),
+                                         fg_color="transparent", border_width=1, border_color="#5A554A", text_color="#D1CDBF",
+                                         hover_color="#2b2823", corner_radius=6, command=self.open_browser)
+        self.browser_btn.pack(side="left", padx=(12, 0))
 
         # Progress elements
         self.progress_bar = ctk.CTkProgressBar(self.content_frame, height=4, corner_radius=0, fg_color="#2b2823", progress_color="#C89B66")
-        self.progress_bar.set(0)
-        self.progress_bar.pack(fill="x", pady=(10, 5))
-        self.progress_bar.pack_forget() # Hide initially
+        self.progress_bar.set(0)  # packed when a download starts
 
-        self.status_label = ctk.CTkLabel(self.content_frame, text="", font=ctk.CTkFont(size=12), text_color="#8A8679")
+        self.status_label = ctk.CTkLabel(self.content_frame, text="", font=ctk.CTkFont(size=12), text_color="#8A8679", justify="left", wraplength=600)
         self.status_label.pack(anchor="w", pady=5)
 
         # Variables
@@ -110,13 +116,38 @@ class MedyaIndiriciApp(ctk.CTk):
         
         self.bind("<Map>", self.on_map)
         self.downloading = False
+        self.cancel_event = threading.Event()
+        self.worker = None
+        self.browser = None
+        self.media_seen = False
+        self.ui_queue = queue.SimpleQueue()  # Tk is only safe to touch from the main thread
         self.angle = 0
         
         # Start animations
         self.attributes('-alpha', 0.0)
         self.fade_in()
         self.animate_canvas()
-        
+        self.poll()
+
+    def add_menu(self, label, variable, values, style, command=None):
+        ctk.CTkLabel(self.options_frame, text=label, font=ctk.CTkFont(size=13), text_color="#8A8679").pack(side="left", padx=(0, 8))
+        menu = ctk.CTkOptionMenu(self.options_frame, variable=variable, values=values, width=110, command=command, **style)
+        menu.pack(side="left", padx=(0, 24))
+        return menu
+
+    def on_format_change(self, fmt):
+        self.quality_menu.configure(state="disabled" if fmt in downloader.AUDIO_FORMATS else "normal")
+
+    def show_in_taskbar(self):
+        # Windows hides borderless windows from the taskbar and Alt+Tab unless asked not to
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetParent(self.winfo_id())
+        style = user32.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
+        if not style & 0x40000:  # WS_EX_APPWINDOW
+            user32.SetWindowLongW(hwnd, -20, (style & ~0x80) | 0x40000)
+            self.withdraw()
+            self.after(10, self.deiconify)
+
     def resource_path(self, relative_path):
         try:
             base_path = sys._MEIPASS
@@ -182,6 +213,7 @@ class MedyaIndiriciApp(ctk.CTk):
     def on_map(self, event):
         if self.state() == 'normal' and not self.overrideredirect():
             self.overrideredirect(True)
+            self.after(10, self.show_in_taskbar)
 
     def fade_in(self):
         alpha = self.attributes('-alpha')
@@ -198,105 +230,130 @@ class MedyaIndiriciApp(ctk.CTk):
             self.destroy()
 
     def close_app(self):
-        if self.downloading:
-            self.status_label.configure(text="İşlem devam ederken kapatılamaz, lütfen bekleyin.", text_color="#A85A5A")
-            return
+        self.cancel_event.set()
+        if self.browser:
+            self.browser.close()
         self.fade_out_and_close()
 
-    def my_hook(self, d):
-        if d['status'] == 'downloading':
-            p = d.get('_percent_str', '0%').replace('%','').strip()
-            import re
-            p = re.sub(r'\x1b\[[0-9;]*m', '', p)
-            try:
-                percent = float(p) / 100.0
-                self.progress_bar.set(percent)
-                speed = d.get('_speed_str', 'Bilinmiyor')
-                eta = d.get('_eta_str', 'Bilinmiyor')
-                speed = re.sub(r'\x1b\[[0-9;]*m', '', speed)
-                eta = re.sub(r'\x1b\[[0-9;]*m', '', eta)
-                self.status_label.configure(text=f"İndiriliyor: %{p} | Hız: {speed} | Kalan: {eta}", text_color="#C89B66")
-            except Exception as e:
-                pass
-        elif d['status'] == 'finished':
-            self.status_label.configure(text="İndirme tamamlandı, dosya hazırlanıyor...", text_color="#C89B66")
-            self.progress_bar.set(1.0)
+    def poll(self):
+        while not self.ui_queue.empty():
+            self.ui_queue.get()()
+        if self.browser and not self.downloading:
+            if not self.browser.is_open:
+                self.browser = None
+                self.attributes("-topmost", False)
+                self.reset_buttons()
+                self.set_status("")
+            elif self.browser.has_media() != self.media_seen:
+                self.media_seen = not self.media_seen
+                if self.media_seen:
+                    self.set_status("Video yakalandı. Sekmesi öndeyken 'Sayfadakini İndir'e basın.", "#87A878")
+        self.after(100, self.poll)
 
-    def start_download(self):
-        url = self.url_var.get().strip()
-        if not url:
-            self.status_label.configure(text="Lütfen geçerli bir bağlantı girin.", text_color="#A85A5A")
+    def set_status(self, text, color="#8A8679"):
+        self.status_label.configure(text=text, text_color=color)
+
+    def show_progress(self, d):
+        if d["status"] == "downloading" and "downloaded_bytes" in d:
+            total = d.get("total_bytes") or d.get("total_bytes_estimate")
+            parts = [f"{d['downloaded_bytes'] / 1048576:.1f} MB"]
+            if total:
+                fraction = min(d["downloaded_bytes"] / total, 1)
+                self.progress_bar.set(fraction)
+                parts[0] = f"%{fraction * 100:.0f} ({total / 1048576:.1f} MB)"
+            if d.get("speed"):
+                parts.append(f"Hız: {d['speed'] / 1048576:.1f} MB/sn")
+            if d.get("eta"):
+                parts.append(f"Kalan: {int(d['eta']) // 60}:{int(d['eta']) % 60:02d}")
+            info = d.get("info_dict", {})
+            if (info.get("n_entries") or 1) > 1:
+                parts.insert(0, f"{info['playlist_autonumber']}/{info['n_entries']}")
+            self.set_status("İndiriliyor: " + " | ".join(parts), "#C89B66")
+        elif d["status"] == "started":
+            self.set_status("İndirme tamamlandı, dosya hazırlanıyor...", "#C89B66")
+
+    def start_download(self, browser=None):
+        if self.downloading:
+            return
+        url = self.url_entry.get().strip()
+        if not browser and not url:
+            self.set_status("Lütfen geçerli bir bağlantı girin.", "#A85A5A")
             return
 
         self.downloading = True
-        self.download_btn.configure(state="disabled", text="HAZIRLANIYOR...", fg_color="#5A554A")
-        self.progress_bar.pack(fill="x", pady=(10, 5))
+        self.cancel_event = cancel = threading.Event()
+        self.download_btn.configure(text="İPTAL", fg_color="#5A554A", text_color="#EAE6D5", command=self.cancel_download)
+        self.browser_btn.configure(state="disabled")
+        self.progress_bar.pack(fill="x", pady=(5, 5), before=self.status_label)
         self.progress_bar.set(0)
-        self.status_label.configure(text="Bağlantı kuruluyor...", text_color="#8A8679")
-        
-        thread = threading.Thread(target=self.download_thread, args=(url,))
-        thread.start()
+        self.set_status("Bağlantı kuruluyor...")
 
-    def download_thread(self, url):
+        options = dict(fmt=self.format_var.get(), quality=self.quality_var.get(), cancelled=cancel.is_set,
+                       folder=os.path.join(os.path.expanduser("~"), "Desktop"),
+                       on_progress=lambda d: self.ui_queue.put(lambda: self.show_progress(d)))
+        self.worker = threading.Thread(target=self.download_thread, args=(url, browser, options), daemon=True)
+        self.worker.start()
+
+    def cancel_download(self):
+        self.cancel_event.set()
+        self.set_status("İptal ediliyor...")
+
+    def download_thread(self, url, browser, options):
         try:
-            ffmpeg_path = imageio_ffmpeg.get_ffmpeg_exe()
-            desktop_path = os.path.join(os.path.expanduser("~"), "Desktop")
-            is_audio = (self.format_var.get() == "Audio (MP3)")
-            
-            ydl_opts = {
-                'outtmpl': os.path.join(desktop_path, '%(title)s.%(ext)s'),
-                'progress_hooks': [self.my_hook],
-                'ffmpeg_location': ffmpeg_path,
-                'quiet': True,
-                'no_warnings': True,
-                'nocheckcertificate': True,
-                'noplaylist': True,
-                'concurrent_fragment_downloads': 10,
-                'restrictfilenames': True
-            }
-
-            if is_audio:
-                ydl_opts['format'] = 'bestaudio/best'
-                ydl_opts['postprocessors'] = [{
-                    'key': 'FFmpegExtractAudio',
-                    'preferredcodec': 'mp3',
-                    'preferredquality': '192',
-                }]
-                ydl_opts['postprocessor_args'] = {
-                    'default': [
-                        '-codec:a', 'libmp3lame',
-                        '-ar', '44100',
-                        '-ac', '2',
-                        '-b:a', '192k',
-                        '-joint_stereo', '1',
-                        '-id3v2_version', '3',
-                        '-map_metadata', '-1'
-                    ]
-                }
+            if browser:
+                files = downloader.download_captured(browser.current_page(), **options)
             else:
-                ydl_opts['format'] = 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best'
-                ydl_opts['merge_output_format'] = 'mp4'
-
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                ydl.download([url])
-
-            self.status_label.configure(text="Dosya başarıyla masanıza bırakıldı.", text_color="#87A878")
-            
+                files = downloader.download(url, **options)
+            name = os.path.basename(files[0])
+            result = (f"Masaüstüne kaydedildi: {name}" if len(files) == 1 else f"{len(files)} dosya masaüstüne kaydedildi.", "#87A878")
+        except downloader.DownloadCancelled:
+            result = ("İndirme iptal edildi.", "#8A8679")
         except Exception as e:
-            self.status_label.configure(text=f"Hata oluştu, bağlantıyı kontrol edin.", text_color="#A85A5A")
-            print(e)
-            
-        finally:
-            self.downloading = False
-            self.download_btn.configure(state="normal", text="İNDİRMEYİ BAŞLAT", fg_color="#C89B66")
-            self.after(6000, self.reset_ui)
+            result = (downloader.friendly_error(e), "#A85A5A")
+        self.ui_queue.put(lambda: self.finish_download(*result))
 
-    def reset_ui(self):
-        if not self.downloading:
-            self.progress_bar.pack_forget()
-            self.status_label.configure(text="")
+    def finish_download(self, text, color):
+        self.downloading = False
+        self.progress_bar.pack_forget()
+        self.reset_buttons()
+        self.set_status(text, color)
+
+    def reset_buttons(self):
+        self.download_btn.configure(state="normal", text="İNDİRMEYİ BAŞLAT", fg_color="#C89B66", text_color="#181715", command=self.start_download)
+        if self.browser:
+            self.browser_btn.configure(state="normal", text="SAYFADAKİNİ İNDİR", border_color="#C89B66", text_color="#C89B66",
+                                       command=lambda: self.start_download(self.browser))
+        else:
+            self.browser_btn.configure(state="normal", text="TARAYICIDA AÇ", border_color="#5A554A", text_color="#D1CDBF",
+                                       command=self.open_browser)
+
+    def open_browser(self):
+        url = self.url_entry.get().strip() or "https://www.google.com"
+        if "://" not in url:
+            url = "https://" + url
+        self.browser_btn.configure(state="disabled")
+        self.download_btn.configure(state="disabled")
+        self.set_status("Tarayıcı açılıyor...")
+
+        def work():
+            try:
+                browser = capture.Browser(url)
+                self.ui_queue.put(lambda: self.enter_browser_mode(browser))
+            except Exception as e:
+                message = str(e)
+                self.ui_queue.put(lambda: (self.reset_buttons(), self.set_status(message, "#A85A5A")))
+        threading.Thread(target=work, daemon=True).start()
+
+    def enter_browser_mode(self, browser):
+        self.browser, self.media_seen = browser, False
+        self.attributes("-topmost", True)  # stay reachable next to the browser window
+        self.reset_buttons()
+        self.set_status("Açılan pencerede gerekiyorsa giriş yapın, videoyu oynatın, sonra 'Sayfadakini İndir'e basın.")
+
 
 if __name__ == "__main__":
     ctk.set_appearance_mode("dark")
     app = MedyaIndiriciApp()
     app.mainloop()
+    if app.worker:
+        app.worker.join(10)  # let a cancelled download remove its temporary files
