@@ -11,6 +11,8 @@ from urllib.parse import urlsplit
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect
 
+from downloader import known_site
+
 PROFILE = os.path.join(os.environ["LOCALAPPDATA"], "MedyaAtolyesi", "tarayici")
 MANIFEST_TYPES = ("mpegurl", "dash+xml")
 
@@ -141,10 +143,21 @@ class Browser:
             self._paths[session] = path
         elif method == "Network.requestWillBeSent":
             self._requests[session, p["requestId"]] = p["request"]["headers"]
+            if p.get("type") == "Document":
+                self._embed(p["request"], session)
         elif method in ("Network.loadingFinished", "Network.loadingFailed"):
             self._requests.pop((session, p["requestId"]), None)
         elif method == "Network.responseReceived":
             self._response(p, session)
+
+    def _embed(self, request, session):
+        """Sayfaya gömülü oynatıcı (iframe). Ana sayfanın kendi isteği frameNavigated ile zaten silinir."""
+        media = self._pages.get(self._roots.get(session, session))
+        if media is not None and known_site(request["url"]):
+            headers = {k: v for k, v in request["headers"].items() if k == "Referer"}
+            media.pop(request["url"], None)  # yeniden açılan ders en sona geçsin
+            media[request["url"]] = {"url": request["url"], "embed": True,
+                                     "headers": {"User-Agent": self.user_agent} | headers}
 
     def _response(self, p, session):
         response = p["response"]

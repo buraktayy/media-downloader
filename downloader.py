@@ -209,23 +209,45 @@ def rank_media(media, cookies):
     return [media[i] for i in order]
 
 
+def known_site(url):
+    """yt-dlp'nin adıyla tanıdığı bir site ya da gömülü oynatıcı mı?"""
+    return any(ie.ie_key() != "Generic" and ie.suitable(url) for ie in yt_dlp.extractor.list_extractor_classes())
+
+
+def sources(page, cookies):
+    """Sayfadaki videoyu indirmenin yolları, denenecek sırayla."""
+    whole_page = {"url": page["url"], "headers": {"User-Agent": page["user_agent"]}, "first_only": True}
+    known = known_site(page["url"])
+    if known:
+        yield whole_page
+    media = rank_media([m for m in page["media"] if not m.get("embed")], cookies)
+    players = {urlsplit(m["headers"].get("Referer", "")).netloc for m in media}
+    has_manifest = bool(media) and media[0]["manifest"]
+    media = [{"url": m["url"], "headers": m["headers"], "title": page["title"]} for m in media]
+    # Eğitim siteleri dersi çoğunlukla gömülü Vimeo/YouTube ile oynatır; son açılan güncel derstir.
+    embeds = [{"url": m["url"], "headers": m["headers"], "first_only": True}
+              for m in reversed(page["media"]) if m.get("embed")]
+    # Yakalanan akışı oynatan gömülü oynatıcı en doğru kaynaktır.
+    yield from (e for e in embeds if urlsplit(e["url"]).netloc in players)
+    embeds = [e for e in embeds if urlsplit(e["url"]).netloc not in players]
+    # Oynatılan akış listesi kesin bilgidir; tek dosyalar ise reklam ya da parça olabilir.
+    yield from media + embeds if has_manifest else embeds + media
+    if not known:
+        yield whole_page  # oynatılanı değil sayfadaki ilk videoyu bulur, o yüzden en son
+
+
 def download_captured(page, fmt, quality, folder, on_progress=lambda d: None, cancelled=lambda: False):
-    """Tarayıcıdaki sayfa: önce siteyi tanıyan çıkarıcı, olmazsa tarayıcının oynattığı akış."""
-    common = dict(fmt=fmt, quality=quality, folder=folder, on_progress=on_progress, cancelled=cancelled,
-                  cookies=[cdp_cookie(c) for c in page["cookies"]])
-    try:
-        return download(page["url"], headers={"User-Agent": page["user_agent"]}, first_only=True, **common)
-    except DownloadCancelled:
-        raise
-    except Exception as error:
-        if not page["media"] or re.search("drm", str(error), re.I):
-            raise
-        last = error
-    for item in rank_media(page["media"], common["cookies"]):
+    """Tarayıcıda açık olan sayfadaki videoyu indirir."""
+    cookies = [cdp_cookie(c) for c in page["cookies"]]
+    first_error = None
+    for source in sources(page, cookies):
         try:
-            return download(item["url"], headers=item["headers"], title=page["title"], **common)
+            return download(fmt=fmt, quality=quality, folder=folder, on_progress=on_progress, cancelled=cancelled,
+                            cookies=cookies, **source)
         except DownloadCancelled:
             raise
         except Exception as error:
-            last = error
-    raise last
+            if re.search(r"\bdrm\b", str(error), re.I):
+                raise  # kalan kaynaklar aynı videonun şifreli parçaları
+            first_error = first_error or error
+    raise first_error

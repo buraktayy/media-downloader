@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 import downloader as d
 from capture import Browser, classify
@@ -20,13 +21,18 @@ v('/reklam' + '.mp4'); setTimeout(() => v('/asil' + '.mp4'), 300);
 </script>"""
 
 
+LESSON = """<title>Ders 1</title><body><script>setTimeout(() => {
+const f = document.createElement('iframe'); f.src = 'https://player.vimeo.com/video/1'; document.body.append(f) }, 200)
+</script>"""
+
+
 class Handler(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
-        if self.path == "/sayfa":
+        if self.path in ("/sayfa", "/ders"):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
-            self.wfile.write(PAGE.encode())
+            self.wfile.write((PAGE if self.path == "/sayfa" else LESSON).encode())
         elif self.path == "/asil.mp4" and not ("/sayfa" in self.headers.get("Referer", "")
                                                and "izin=evet" in self.headers.get("Cookie", "")):
             self.send_error(403)
@@ -114,6 +120,44 @@ class Tests(unittest.TestCase):
         self.assertTrue(ranked[0]["url"].endswith("ana.m3u8"), [m["url"] for m in ranked])
         [path] = d.download(ranked[0]["url"], "MP4", "En iyi", self.out)
         self.assertEqual(sorted(streams(path)["codec"]), ["aac", "h264"])
+
+    def order(self, page_url, *media):
+        page = {"url": page_url, "title": "Ders", "user_agent": "UA", "media": list(media)}
+        with mock.patch.object(d, "rank_media", lambda media, cookies: media):
+            return [s["url"] for s in d.sources(page, [])]
+
+    def test_source_order(self):
+        old, new = ({"url": f"https://player.vimeo.com/video/{i}", "embed": True, "headers": {}} for i in (1, 2))
+        hls = {"url": "https://c/x.m3u8", "manifest": True, "headers": {}}
+        mp4 = {"url": "https://c/x.mp4", "manifest": False, "headers": {}}
+        course, udemy = "https://kurs.example/ders", "https://www.udemy.com/course/x/learn/lecture/1"
+        self.assertEqual(self.order(course, old, new, mp4), [new["url"], old["url"], mp4["url"], course])
+        self.assertEqual(self.order(course, old, hls), [hls["url"], old["url"], course])
+        from_player = hls | {"headers": {"Referer": "https://player.vimeo.com/"}}
+        promo = {"url": "https://www.youtube.com/embed/jNQXAC9IVRw", "embed": True, "headers": {}}
+        self.assertEqual(self.order(course, old, promo, from_player), [old["url"], hls["url"], promo["url"], course])
+        self.assertEqual(self.order(udemy, hls), [udemy, hls["url"]])
+
+    def test_drm_stops_instead_of_saving_encrypted_parts(self):
+        page = {"url": "https://kurs.example/ders", "title": "Ders", "user_agent": "UA", "cookies": [], "media": [
+            {"url": f"https://c/{n}", "manifest": n == "x.mpd", "headers": {}, "size": 1} for n in ("x.mpd", "x.mp4")]}
+        with mock.patch.object(d, "rank_media", lambda media, cookies: media), \
+                mock.patch.object(d, "download", side_effect=Exception("This video is DRM protected")) as download:
+            with self.assertRaisesRegex(Exception, "DRM"):
+                d.download_captured(page, "MP4", "En iyi", self.out)
+        self.assertEqual(download.call_count, 1)
+
+    def test_embedded_player_is_captured_with_referer(self):
+        browser = Browser(self.base + "/ders", os.path.join(self._tmp.name, "profil2"), ["--headless=new"])
+        try:
+            deadline = time.monotonic() + 15
+            while not browser.has_media() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            [embed] = browser.current_page()["media"]
+        finally:
+            browser.close()
+        self.assertEqual(embed["url"], "https://player.vimeo.com/video/1")
+        self.assertEqual(embed["headers"]["Referer"], self.base + "/")
 
     def test_browser_capture(self):
         """JS ile yüklenen, Referer + çerez isteyen video: reklam değil asıl video inmeli."""

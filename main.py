@@ -309,7 +309,10 @@ class MedyaIndiriciApp(ctk.CTk):
         except downloader.DownloadCancelled:
             result = ("İndirme iptal edildi.", "#8A8679")
         except Exception as e:
-            result = (downloader.friendly_error(e), "#A85A5A")
+            text = downloader.friendly_error(e)
+            if browser and "Tarayıcıda Aç" in text:  # already there
+                text = "Video alınamadı. Sayfada giriş yapıp videoyu oynatın, sonra tekrar deneyin."
+            result = (text, "#A85A5A")
         self.ui_queue.put(lambda: self.finish_download(*result))
 
     def finish_download(self, text, color):
