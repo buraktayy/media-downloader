@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "Medya Atölyesi",
+  "version": "1.0",
+  "description": "Açık sayfadaki videoyu Medya Atölyesi uygulamasına gönderir.",
+  "icons": { "128": "icon.png" },
+  "action": { "default_title": "Videoyu indir", "default_icon": "icon.png" },
+  "permissions": ["webRequest", "cookies", "tabs", "storage", "contextMenus", "notifications"],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "background.js", "scripts": ["background.js"] },
+  "minimum_chrome_version": "121",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "medya-atolyesi@buraktayy",
+      "strict_min_version": "140.0",
+      "data_collection_permissions": { "required": ["authenticationInfo", "browsingActivity"] }
+    }
+  }
+}

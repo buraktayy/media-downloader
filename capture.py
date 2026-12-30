@@ -15,6 +15,7 @@ from downloader import known_site
 
 PROFILE = os.path.join(os.environ["LOCALAPPDATA"], "MedyaAtolyesi", "tarayici")
 MANIFEST_TYPES = ("mpegurl", "dash+xml")
+SENT_HEADERS = ("Referer", "Origin", "Authorization")
 
 
 def find_browser():
@@ -167,7 +168,7 @@ class Browser:
             return
         sent = self._requests.get((session, p["requestId"]), {})
         headers = {"User-Agent": self.user_agent}
-        headers.update({k: v for k, v in sent.items() if k in ("Referer", "Origin", "Authorization")})
+        headers.update({k: v for k, v in sent.items() if k in SENT_HEADERS})
         got = {k.lower(): v for k, v in response["headers"].items()}
         size = got.get("content-range", "").rpartition("/")[2] or got.get("content-length", "")
         media[response["url"]] = {"url": response["url"], "manifest": kind == "manifest", "headers": headers,

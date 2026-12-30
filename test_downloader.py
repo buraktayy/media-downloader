@@ -1,6 +1,8 @@
 """İnternetsiz testler: python test_downloader.py"""
 import functools
+import http.client
 import http.server
+import json
 import os
 import re
 import subprocess
@@ -11,6 +13,7 @@ import unittest
 from unittest import mock
 
 import downloader as d
+from bridge import Bridge
 from capture import Browser, classify
 
 PAGE = """<title>Gizli: Şarkı / Ağaç?</title><body><script>
@@ -158,6 +161,39 @@ class Tests(unittest.TestCase):
             browser.close()
         self.assertEqual(embed["url"], "https://player.vimeo.com/video/1")
         self.assertEqual(embed["headers"]["Referer"], self.base + "/")
+
+    def test_extension_bridge(self):
+        pages, accept = [], [True]
+        server = Bridge(lambda page: pages.append(page) or accept[0], port=0)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        def post(body, **headers):
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            connection.request("POST", "/indir", json.dumps(body), {"X-Medya-Atolyesi": "1"} | headers)
+            status = connection.getresponse().status
+            connection.close()
+            return status
+
+        item = {"type": "xmlhttprequest", "mime": "", "size": 5, "headers": {"Referer": "https://k/", "Cookie": "x"}}
+        body = {"url": "https://k/ders", "title": "Ders", "user_agent": "UA", "cookies": [
+            {"name": "a", "value": "b", "domain": ".k", "path": "/", "secure": True, "expires": -1}], "media": [
+            item | {"url": "https://k/reklam", "type": "sub_frame"},
+            item | {"url": "https://player.vimeo.com/video/1", "type": "sub_frame"},
+            item | {"url": "https://c/x.m3u8"}, item | {"url": "https://c/1.ts"}]}
+        self.assertEqual(post(body), 200)
+        embed, manifest = pages[0]["media"]
+        self.assertTrue(embed["embed"] and manifest["manifest"])
+        self.assertEqual(manifest["headers"], {"User-Agent": "UA", "Referer": "https://k/"})
+        d.cdp_cookie(pages[0]["cookies"][0])
+        accept[0] = False
+        self.assertEqual(post(body), 409)
+        # Web siteleri özel başlığı gönderemez, sahte alan adıyla (DNS rebinding) da ulaşamaz.
+        self.assertEqual(post(body, **{"X-Medya-Atolyesi": ""}), 403)
+        self.assertEqual(post(body, Host="kotu.example"), 403)
+        for bad in ({}, [], body | {"url": "file:///c:/x"}, body | {"title": "a\r\nCookie: x"}, body | {"media": [1]}):
+            self.assertEqual(post(bad), 400, bad)
+        self.assertEqual(len(pages), 2)
 
     def test_browser_capture(self):
         """JS ile yüklenen, Referer + çerez isteyen video: reklam değil asıl video inmeli."""

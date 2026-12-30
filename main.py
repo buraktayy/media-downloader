@@ -6,6 +6,7 @@ import queue
 import sys
 import threading
 
+import bridge
 import capture
 import downloader
 
@@ -128,6 +129,10 @@ class MedyaIndiriciApp(ctk.CTk):
         self.fade_in()
         self.animate_canvas()
         self.poll()
+        try:
+            bridge.Bridge(self.on_extension_page)
+        except OSError:
+            self.set_status("Tarayıcı eklentisi bağlanamıyor: uygulama zaten açık olabilir.", "#A85A5A")
 
     def add_menu(self, label, variable, values, style, command=None):
         ctk.CTkLabel(self.options_frame, text=label, font=ctk.CTkFont(size=13), text_color="#8A8679").pack(side="left", padx=(0, 8))
@@ -250,6 +255,13 @@ class MedyaIndiriciApp(ctk.CTk):
                     self.set_status("Video yakalandı. Sekmesi öndeyken 'Sayfadakini İndir'e basın.", "#87A878")
         self.after(100, self.poll)
 
+    def on_extension_page(self, page):
+        """Called from the bridge thread when the browser extension sends a page."""
+        if self.downloading:
+            return False
+        self.ui_queue.put(lambda: self.start_download(lambda: page))
+        return True
+
     def set_status(self, text, color="#8A8679"):
         self.status_label.configure(text=text, text_color=color)
 
@@ -272,11 +284,12 @@ class MedyaIndiriciApp(ctk.CTk):
         elif d["status"] == "started":
             self.set_status("İndirme tamamlandı, dosya hazırlanıyor...", "#C89B66")
 
-    def start_download(self, browser=None):
+    def start_download(self, get_page=None):
+        """Download the link in the box, or the browser page that get_page returns."""
         if self.downloading:
             return
         url = self.url_entry.get().strip()
-        if not browser and not url:
+        if not get_page and not url:
             self.set_status("Lütfen geçerli bir bağlantı girin.", "#A85A5A")
             return
 
@@ -291,17 +304,17 @@ class MedyaIndiriciApp(ctk.CTk):
         options = dict(fmt=self.format_var.get(), quality=self.quality_var.get(), cancelled=cancel.is_set,
                        folder=os.path.join(os.path.expanduser("~"), "Desktop"),
                        on_progress=lambda d: self.ui_queue.put(lambda: self.show_progress(d)))
-        self.worker = threading.Thread(target=self.download_thread, args=(url, browser, options), daemon=True)
+        self.worker = threading.Thread(target=self.download_thread, args=(url, get_page, options), daemon=True)
         self.worker.start()
 
     def cancel_download(self):
         self.cancel_event.set()
         self.set_status("İptal ediliyor...")
 
-    def download_thread(self, url, browser, options):
+    def download_thread(self, url, get_page, options):
         try:
-            if browser:
-                files = downloader.download_captured(browser.current_page(), **options)
+            if get_page:
+                files = downloader.download_captured(get_page(), **options)
             else:
                 files = downloader.download(url, **options)
             name = os.path.basename(files[0])
@@ -310,7 +323,7 @@ class MedyaIndiriciApp(ctk.CTk):
             result = ("İndirme iptal edildi.", "#8A8679")
         except Exception as e:
             text = downloader.friendly_error(e)
-            if browser and "Tarayıcıda Aç" in text:  # already there
+            if get_page and "Tarayıcıda Aç" in text:  # already there
                 text = "Video alınamadı. Sayfada giriş yapıp videoyu oynatın, sonra tekrar deneyin."
             result = (text, "#A85A5A")
         self.ui_queue.put(lambda: self.finish_download(*result))
@@ -325,7 +338,7 @@ class MedyaIndiriciApp(ctk.CTk):
         self.download_btn.configure(state="normal", text="İNDİRMEYİ BAŞLAT", fg_color="#C89B66", text_color="#181715", command=self.start_download)
         if self.browser:
             self.browser_btn.configure(state="normal", text="SAYFADAKİNİ İNDİR", border_color="#C89B66", text_color="#C89B66",
-                                       command=lambda: self.start_download(self.browser))
+                                       command=lambda: self.start_download(self.browser.current_page))
         else:
             self.browser_btn.configure(state="normal", text="TARAYICIDA AÇ", border_color="#5A554A", text_color="#D1CDBF",
                                        command=self.open_browser)
